@@ -37,6 +37,13 @@ namespace NetSquare.Core
         /// Gets or sets the heartbeat timeout in milliseconds. Use 0 to disable heartbeat timeout checks.
         /// </summary>
         public int HeartbeatTimeoutMilliseconds { get; set; }
+        /// <summary>
+        /// Gets or sets whether a producer waits for room when this client's TCP send queue is full.
+        /// True: the producer waits up to <see cref="TcpBackpressureTimeoutMilliseconds"/>, then the connection is closed.
+        /// False: the connection is closed at once, and the producer never waits. The server uses false, so one client
+        /// that stops reading cannot stall the thread that also sends to every other client.
+        /// </summary>
+        public bool WaitWhenSendQueueFull { get; set; } = true;
 
         // events
         /// <summary>
@@ -236,6 +243,14 @@ namespace NetSquare.Core
         /// Stores whether the TCP transport is closed for new producers.
         /// </summary>
         private int tcpTransportClosed = 1;
+        /// <summary>
+        /// Set once a receive path or a send failure has reported the connection as lost.
+        /// </summary>
+        private int connectionLost;
+        /// <summary>
+        /// Set once the receive loop owns the socket. From then on, closures are detected by the loop itself.
+        /// </summary>
+        private int receiveLoopStarted;
 
         /// <summary>
         /// Initializes a new instance of the connected client class.
@@ -255,6 +270,9 @@ namespace NetSquare.Core
         /// <returns> true if the client is connected, else false</returns>
         public bool IsConnected()
         {
+            if (Volatile.Read(ref tcpTransportClosed) != 0 || Volatile.Read(ref connectionLost) != 0)
+                return false;
+
             Socket socket = TcpSocket;
             if (socket == null)
                 return false;
@@ -263,6 +281,11 @@ namespace NetSquare.Core
             {
                 if (!socket.Connected)
                     return false;
+
+                // Once the receive loop runs, it reports FIN, RST and socket errors itself. Probing here would race it:
+                // Poll can see bytes that the pending receive consumes first, and the blocking Peek then waits for new data.
+                if (Volatile.Read(ref receiveLoopStarted) != 0)
+                    return true;
 
                 if (socket.Poll(0, SelectMode.SelectRead))
                 {
@@ -283,6 +306,15 @@ namespace NetSquare.Core
             //return !((TcpSocket.Poll(1000, SelectMode.SelectRead) && TcpSocket.Available == 0)/* || !TcpSocket.Connected*/);
         }
 
+
+        /// <summary>
+        /// Records that the connection is lost, then raises the disconnection event.
+        /// </summary>
+        private void NotifyConnectionLost()
+        {
+            Volatile.Write(ref connectionLost, 1);
+            OnDisconected?.Invoke(ID);
+        }
 
         /// <summary>
         /// Closes the TLS layer and its underlying TCP socket.
@@ -431,6 +463,12 @@ namespace NetSquare.Core
                     return true;
 
                 ReleaseTcpQueueCapacity(messageLength);
+                if (!WaitWhenSendQueueFull)
+                {
+                    HandleTcpSendQueueOverflow("TCP send queue is full for client " + ID + ".");
+                    return false;
+                }
+
                 bool backpressureTimedOut = false;
                 lock (tcpQueueBackpressureLock)
                 {
@@ -465,7 +503,7 @@ namespace NetSquare.Core
 
                 if (backpressureTimedOut)
                 {
-                    HandleTcpBackpressureTimeout();
+                    HandleTcpSendQueueOverflow("TCP send queue remained saturated for client " + ID + ".");
                     return false;
                 }
             }
@@ -474,18 +512,18 @@ namespace NetSquare.Core
         }
 
         /// <summary>
-        /// Closes a connection whose TCP consumer remained saturated beyond the configured timeout.
+        /// Closes a connection whose TCP consumer cannot keep up with its bounded send queue.
         /// </summary>
-        private void HandleTcpBackpressureTimeout()
+        /// <param name="reason">Message of the reported exception.</param>
+        private void HandleTcpSendQueueOverflow(string reason)
         {
             if (!TryCloseTcpTransport())
                 return;
 
             Interlocked.Increment(ref nbMessagesDropped);
-            TimeoutException exception = new TimeoutException(
-                "TCP send queue remained saturated for client " + ID + ".");
+            TimeoutException exception = new TimeoutException(reason);
             try { OnException?.Invoke(exception); }
-            finally { OnDisconected?.Invoke(ID); }
+            finally { NotifyConnectionLost(); }
         }
 
         /// <summary>
@@ -562,6 +600,8 @@ namespace NetSquare.Core
         public void SetClient(Socket tcpClient, bool isClient, bool enableUDP, byte[] udpSessionKey = null, Stream tcpStream = null)
         {
             TcpSocket = tcpClient;
+            Volatile.Write(ref connectionLost, 0);
+            Volatile.Write(ref receiveLoopStarted, 0);
             Volatile.Write(ref tcpTransportClosed, 0);
             // Start message transports only after the handshake selected their negotiated settings.
             tcpTransportStream = tcpStream;
@@ -582,6 +622,7 @@ namespace NetSquare.Core
             if (tcpTransportStream != null)
             {
                 // TLS frames must be read through SslStream because their socket bytes remain encrypted.
+                Volatile.Write(ref receiveLoopStarted, 1);
                 StartReceivingStreamMessages();
                 return;
             }
@@ -601,6 +642,7 @@ namespace NetSquare.Core
             receivingLenghtArgs.Completed += MessageLenghtReceived;
             receivingLenghtArgs.SetBuffer(receivingLenghtMessageBuffer, 0, 4);
 
+            Volatile.Write(ref receiveLoopStarted, 1);
             StartReceivingMessageLenght();
             //StartR();
         }
@@ -797,7 +839,7 @@ namespace NetSquare.Core
                 exception is IOException ||
                 exception is ObjectDisposedException)
             {
-                OnDisconected?.Invoke(ID);
+                NotifyConnectionLost();
             }
         }
 
@@ -916,7 +958,7 @@ namespace NetSquare.Core
                   OnException?.Invoke(ex);
                   if (ex is SocketException)
                   {
-                      OnDisconected?.Invoke(ID);
+                      NotifyConnectionLost();
                   }
               }
           }
@@ -951,7 +993,7 @@ namespace NetSquare.Core
                   OnException?.Invoke(ex);
                   if (ex is SocketException)
                   {
-                      OnDisconected?.Invoke(ID);
+                      NotifyConnectionLost();
                   }
               }
           }*/
@@ -1011,7 +1053,7 @@ namespace NetSquare.Core
             {
                 // Closing or authenticating failures terminate the same public connection state as socket failures.
                 OnException?.Invoke(ex);
-                OnDisconected?.Invoke(ID);
+                NotifyConnectionLost();
             }
         }
 
@@ -1052,7 +1094,7 @@ namespace NetSquare.Core
                 OnException?.Invoke(ex);
                 // client disconnected
                 if (ex is SocketException || ex is ObjectDisposedException)
-                    OnDisconected?.Invoke(ID);
+                    NotifyConnectionLost();
             }
         }
 
@@ -1065,7 +1107,7 @@ namespace NetSquare.Core
             {
                 if (e.SocketError != SocketError.Success || e.BytesTransferred <= 0)
                 {
-                    OnDisconected?.Invoke(ID);
+                    NotifyConnectionLost();
                     return;
                 }
 
@@ -1082,7 +1124,7 @@ namespace NetSquare.Core
                 if (receivingMessageLenght < MinTcpMessageSize || receivingMessageLenght > MaxTcpMessageSize)
                 {
                     OnException?.Invoke(new Exception("Invalid TCP message length " + receivingMessageLenght + " from client " + ID));
-                    OnDisconected?.Invoke(ID);
+                    NotifyConnectionLost();
                     return;
                 }
 
@@ -1102,7 +1144,7 @@ namespace NetSquare.Core
                 OnException?.Invoke(ex);
                 // client disconnected
                 if (ex is SocketException || ex is ObjectDisposedException)
-                    OnDisconected?.Invoke(ID);
+                    NotifyConnectionLost();
             }
         }
 
@@ -1115,7 +1157,7 @@ namespace NetSquare.Core
             {
                 if (e.SocketError != SocketError.Success || e.BytesTransferred <= 0)
                 {
-                    OnDisconected?.Invoke(ID);
+                    NotifyConnectionLost();
                     return;
                 }
 
@@ -1140,7 +1182,8 @@ namespace NetSquare.Core
                     receivingTCPMessage.Client = this;
                     NetworkMessage receivedMessage = receivingTCPMessage;
                     receivingTCPMessage = null;
-                    StartReceivingMessageLenght();
+                    // Hand this message over before posting the next receive. Posting first let the next completion run on
+                    // another pool thread and enqueue message N+1 before message N, breaking per-client ordering.
                     try
                     {
                         OnMessageReceived?.Invoke(receivedMessage);
@@ -1149,13 +1192,14 @@ namespace NetSquare.Core
                     {
                         OnException?.Invoke(ex);
                     }
+                    StartReceivingMessageLenght();
                 }
             }
             catch (Exception ex)
             {
                 OnException?.Invoke(ex);
                 // client disconnected
-                OnDisconected?.Invoke(ID);
+                NotifyConnectionLost();
             }
         }
 

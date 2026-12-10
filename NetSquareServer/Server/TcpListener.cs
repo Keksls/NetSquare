@@ -576,7 +576,9 @@ namespace NetSquare.Server
                 connectedClient = new ConnectedClient
                 {
                     HeartbeatTimeoutMilliseconds = server.HeartbeatEnabled
-                        ? server.HeartbeatTimeoutMilliseconds : 0
+                        ? server.HeartbeatTimeoutMilliseconds : 0,
+                    // A client that stops reading is dropped when its send queue fills, without stalling the others.
+                    WaitWhenSendQueueFull = false
                 };
                 bool enableUdp = selectedTransport == NetSquareProtocoleType.TCP_AND_UDP;
                 connectedClient.SetClient(
